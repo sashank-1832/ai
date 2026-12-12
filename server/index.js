@@ -1,165 +1,620 @@
+
 import express from "express";
 import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import dotenv from "dotenv";
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { GoogleGenAI } from "@google/genai";
 import path from "path";
 import { fileURLToPath } from "url";
 
 dotenv.config();
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
+
 app.use(express.json({ limit: "1mb" }));
 app.use(express.static(path.join(__dirname, "../public")));
 
-const userSchema = new mongoose.Schema({
-  name: { type: String, required: true, trim: true, maxlength: 80 },
-  email: { type: String, required: true, unique: true, lowercase: true, trim: true },
-  passwordHash: { type: String, required: true }
-}, { timestamps: true });
-const User = mongoose.model("User", userSchema);
-
-const noteSchema = new mongoose.Schema({
-  title: { type: String, required: true, trim: true, maxlength: 120 },
-  content: { type: String, required: true, maxlength: 20000 },
-  userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-  createdAt: { type: Date, default: Date.now }
-});
-const taskSchema = new mongoose.Schema({
-  title: { type: String, required: true, trim: true, maxlength: 240 },
-  completed: { type: Boolean, default: false },
-  userId: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-  createdAt: { type: Date, default: Date.now }
-});
-const Note = mongoose.model("Note", noteSchema);
-const Task = mongoose.model("Task", taskSchema);
+// ===============================
+// DATABASE CONNECTION
+// ===============================
 
 let dbReady = false;
-mongoose.connect(process.env.MONGODB_URI || "")
-  .then(() => { dbReady = true; console.log("MongoDB connected"); })
-  .catch(err => console.error("MongoDB connection failed:", err.message));
 
+mongoose.connection.on("connected", () => {
+  dbReady = true;
+  console.log("MongoDB connected successfully");
+});
 
-const tokenFor = user => jwt.sign({ sub: user._id.toString() }, process.env.JWT_SECRET || "development-only-change-this-secret", { expiresIn: "7d" });
-const publicUser = user => ({ id: user._id, name: user.name, email: user.email });
-async function requireAuth(req, res, next) {
+mongoose.connection.on("disconnected", () => {
+  dbReady = false;
+  console.log("MongoDB disconnected");
+});
+
+mongoose.connection.on("error", (err) => {
+  dbReady = false;
+  console.error("MongoDB error:", err.message);
+});
+
+async function connectDatabase() {
+  if (!process.env.MONGODB_URI) {
+    console.error("MONGODB_URI is missing");
+    return;
+  }
+
   try {
-    const header = req.headers.authorization || "";
-    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
-    if (!token) return res.status(401).json({ error: "Please sign in to continue." });
-    const payload = jwt.verify(token, process.env.JWT_SECRET || "development-only-change-this-secret");
-    const user = await User.findById(payload.sub).select("_id name email");
-    if (!user) return res.status(401).json({ error: "Your session is no longer valid. Please sign in again." });
-    req.user = user;
-    next();
-  } catch {
-    return res.status(401).json({ error: "Your session has expired. Please sign in again." });
+    await mongoose.connect(process.env.MONGODB_URI, {
+      serverSelectionTimeoutMS: 10000
+    });
+  } catch (err) {
+    dbReady = false;
+    console.error("MongoDB connection failed:", err.message);
   }
 }
 
+connectDatabase();
+
+// ===============================
+// DATABASE MODELS
+// ===============================
+
+const userSchema = new mongoose.Schema({
+  name: {
+    type: String,
+    required: true,
+    trim: true,
+    maxlength: 80
+  },
+  email: {
+    type: String,
+    required: true,
+    unique: true,
+    lowercase: true,
+    trim: true
+  },
+  passwordHash: {
+    type: String,
+    required: true
+  }
+}, { timestamps: true });
+
+const noteSchema = new mongoose.Schema({
+  title: {
+    type: String,
+    required: true,
+    trim: true,
+    maxlength: 120
+  },
+  content: {
+    type: String,
+    required: true,
+    maxlength: 20000
+  },
+  userId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "User",
+    required: true
+  }
+}, { timestamps: true });
+
+const taskSchema = new mongoose.Schema({
+  title: {
+    type: String,
+    required: true,
+    trim: true,
+    maxlength: 240
+  },
+  completed: {
+    type: Boolean,
+    default: false
+  },
+  userId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "User",
+    required: true
+  }
+}, { timestamps: true });
+
+const User = mongoose.model("User", userSchema);
+const Note = mongoose.model("Note", noteSchema);
+const Task = mongoose.model("Task", taskSchema);
+
+// ===============================
+// AUTHENTICATION HELPERS
+// ===============================
+
+function tokenFor(user) {
+  if (!process.env.JWT_SECRET) {
+    throw new Error("JWT_SECRET is not configured");
+  }
+
+  return jwt.sign(
+    { sub: user._id.toString() },
+    process.env.JWT_SECRET,
+    { expiresIn: "7d" }
+  );
+}
+
+function publicUser(user) {
+  return {
+    id: user._id,
+    name: user.name,
+    email: user.email
+  };
+}
+
+async function requireAuth(req, res, next) {
+  try {
+    const header = req.headers.authorization || "";
+    const token = header.startsWith("Bearer ")
+      ? header.slice(7)
+      : "";
+
+    if (!token) {
+      return res.status(401).json({
+        error: "Please sign in to continue."
+      });
+    }
+
+    if (!process.env.JWT_SECRET) {
+      return res.status(500).json({
+        error: "Authentication is not configured."
+      });
+    }
+
+    const payload = jwt.verify(token, process.env.JWT_SECRET);
+
+    const user = await User.findById(payload.sub)
+      .select("_id name email");
+
+    if (!user) {
+      return res.status(401).json({
+        error: "Your session is invalid. Please sign in again."
+      });
+    }
+
+    req.user = user;
+    next();
+
+  } catch (err) {
+    return res.status(401).json({
+      error: "Your session has expired. Please sign in again."
+    });
+  }
+}
+
+// ===============================
+// HEALTH CHECK
+// ===============================
+
+app.get("/api/health", (_req, res) => {
+  res.json({
+    ok: true,
+    database: dbReady ? "connected" : "disconnected",
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    jwtConfigured: Boolean(process.env.JWT_SECRET)
+  });
+});
+
+// ===============================
+// REGISTER
+// ===============================
+
 app.post("/api/auth/register", async (req, res) => {
   try {
-    if (!dbReady) return res.status(503).json({ error: "Database is not connected yet. Please try again." });
+    if (!dbReady) {
+      return res.status(503).json({
+        error: "Database is not connected. Please try again."
+      });
+    }
+
     const name = String(req.body?.name || "").trim();
-    const email = String(req.body?.email || "").trim().toLowerCase();
+    const email = String(req.body?.email || "")
+      .trim()
+      .toLowerCase();
+
     const password = String(req.body?.password || "");
-    if (name.length < 2) return res.status(400).json({ error: "Please enter your name." });
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
-    if (password.length < 8) return res.status(400).json({ error: "Password must be at least 8 characters." });
-    if (await User.findOne({ email })) return res.status(409).json({ error: "An account with this email already exists. Sign in instead." });
+
+    if (name.length < 2) {
+      return res.status(400).json({
+        error: "Please enter your name."
+      });
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({
+        error: "Enter a valid email address."
+      });
+    }
+
+    if (password.length < 8) {
+      return res.status(400).json({
+        error: "Password must contain at least 8 characters."
+      });
+    }
+
+    if (await User.findOne({ email })) {
+      return res.status(409).json({
+        error: "This email is already registered. Please sign in."
+      });
+    }
+
     const passwordHash = await bcrypt.hash(password, 12);
-    const user = await User.create({ name, email, passwordHash });
-    res.status(201).json({ token: tokenFor(user), user: publicUser(user) });
+
+    const user = await User.create({
+      name,
+      email,
+      passwordHash
+    });
+
+    return res.status(201).json({
+      token: tokenFor(user),
+      user: publicUser(user)
+    });
+
   } catch (err) {
-    if (err.code === 11000) return res.status(409).json({ error: "An account with this email already exists." });
     console.error("Registration error:", err.message);
-    res.status(500).json({ error: "Could not create your account." });
+
+    if (err.code === 11000) {
+      return res.status(409).json({
+        error: "This email is already registered."
+      });
+    }
+
+    return res.status(500).json({
+      error: "Could not create your account."
+    });
   }
 });
+
+// ===============================
+// LOGIN
+// ===============================
 
 app.post("/api/auth/login", async (req, res) => {
   try {
-    if (!dbReady) return res.status(503).json({ error: "Database is not connected yet. Please try again." });
-    const email = String(req.body?.email || "").trim().toLowerCase();
-    const password = String(req.body?.password || "");
-    const user = await User.findOne({ email });
-    if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
-      return res.status(401).json({ error: "Email or password is incorrect." });
+    if (!dbReady) {
+      return res.status(503).json({
+        error: "Database is not connected."
+      });
     }
-    res.json({ token: tokenFor(user), user: publicUser(user) });
+
+    const email = String(req.body?.email || "")
+      .trim()
+      .toLowerCase();
+
+    const password = String(req.body?.password || "");
+
+    const user = await User.findOne({ email });
+
+    if (!user || !(await bcrypt.compare(
+      password,
+      user.passwordHash
+    ))) {
+      return res.status(401).json({
+        error: "Email or password is incorrect."
+      });
+    }
+
+    return res.json({
+      token: tokenFor(user),
+      user: publicUser(user)
+    });
+
   } catch (err) {
     console.error("Login error:", err.message);
-    res.status(500).json({ error: "Could not sign in right now." });
+
+    return res.status(500).json({
+      error: "Could not sign in right now."
+    });
   }
 });
 
-app.get("/api/auth/me", requireAuth, (req, res) => res.json({ user: publicUser(req.user) }));
+// ===============================
+// CURRENT USER
+// ===============================
 
-app.get("/api/health", (_req, res) => res.json({
-  ok: true, database: dbReady ? "connected" : "disconnected",
-  geminiConfigured: Boolean(process.env.GEMINI_API_KEY)
-}));
+app.get("/api/auth/me", requireAuth, (req, res) => {
+  res.json({
+    user: publicUser(req.user)
+  });
+});
+
+// ===============================
+// GEMINI AI TUTOR
+// ===============================
 
 app.post("/api/chat", async (req, res) => {
   try {
     const message = String(req.body?.message || "").trim();
-    if (!message) return res.status(400).json({ error: "Please enter a message." });
-    if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: "Gemini is not configured. Add GEMINI_API_KEY to your server .env file." });
-    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || "gemini-2.0-flash" });
-    const result = await model.generateContent({
-      contents: [{ role: "user", parts: [{ text: `You are Learnly, a friendly expert study tutor. Explain clearly, use examples, and structure answers for students.\n\n${message}` }] }]
+
+    if (!message) {
+      return res.status(400).json({
+        error: "Please enter a message."
+      });
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({
+        error: "Gemini API key is missing."
+      });
+    }
+
+    const ai = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY
     });
-    res.json({ reply: result.response.text() });
+
+    const response = await ai.models.generateContent({
+      model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+      contents: `You are Learnly, a friendly expert AI study tutor.
+
+Your responsibilities:
+- Explain difficult topics in simple language.
+- Give step-by-step solutions.
+- Provide examples for students.
+- Help with mathematics, programming and science.
+- Use headings and bullet points where useful.
+- Be friendly, clear and educational.
+
+Student question:
+${message}`
+    });
+
+    const reply = response.text;
+
+    if (!reply) {
+      throw new Error("Gemini returned an empty response.");
+    }
+
+    return res.json({ reply });
+
   } catch (err) {
-    console.error("Gemini error:", err.message);
-    res.status(502).json({ error: "The AI could not answer right now. Check your Gemini key, model access, and server logs." });
+    console.error("Gemini API error:", {
+      message: err.message,
+      status: err.status,
+      details: err.errorDetails
+    });
+
+    return res.status(502).json({
+      error: "AI Tutor could not generate a response.",
+      details: err.message
+    });
   }
 });
 
-app.get("/api/notes", requireAuth, async (_req, res) => {
-  if (!dbReady) return res.status(503).json({ error: "MongoDB is not connected." });
-  res.json(await Note.find({ userId: req.user._id }).sort({ createdAt: -1 }).lean());
+// ===============================
+// NOTES
+// ===============================
+
+app.get("/api/notes", requireAuth, async (req, res) => {
+  try {
+    if (!dbReady) {
+      return res.status(503).json({
+        error: "MongoDB is disconnected."
+      });
+    }
+
+    const notes = await Note.find({
+      userId: req.user._id
+    }).sort({ createdAt: -1 }).lean();
+
+    res.json(notes);
+
+  } catch (err) {
+    console.error("Fetch notes error:", err.message);
+    res.status(500).json({
+      error: "Could not load notes."
+    });
+  }
 });
+
 app.post("/api/notes", requireAuth, async (req, res) => {
   try {
-    if (!dbReady) return res.status(503).json({ error: "MongoDB is not connected." });
+    if (!dbReady) {
+      return res.status(503).json({
+        error: "MongoDB is disconnected."
+      });
+    }
+
     const title = String(req.body?.title || "").trim();
     const content = String(req.body?.content || "").trim();
-    if (!title || !content) return res.status(400).json({ error: "Title and note content are required." });
-    res.status(201).json(await Note.create({ title, content, userId: req.user._id }));
-  } catch { res.status(500).json({ error: "Could not save note." }); }
+
+    if (!title || !content) {
+      return res.status(400).json({
+        error: "Title and note content are required."
+      });
+    }
+
+    const note = await Note.create({
+      title,
+      content,
+      userId: req.user._id
+    });
+
+    res.status(201).json(note);
+
+  } catch (err) {
+    console.error("Create note error:", err.message);
+    res.status(500).json({
+      error: "Could not save note."
+    });
+  }
 });
+
 app.delete("/api/notes/:id", requireAuth, async (req, res) => {
-  if (!dbReady) return res.status(503).json({ error: "MongoDB is not connected." });
-  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "Invalid note ID." });
-  await Note.findOneAndDelete({ _id: req.params.id, userId: req.user._id }); res.json({ ok: true });
+  try {
+    if (!dbReady) {
+      return res.status(503).json({
+        error: "MongoDB is disconnected."
+      });
+    }
+
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        error: "Invalid note ID."
+      });
+    }
+
+    await Note.findOneAndDelete({
+      _id: req.params.id,
+      userId: req.user._id
+    });
+
+    res.json({ ok: true });
+
+  } catch (err) {
+    console.error("Delete note error:", err.message);
+    res.status(500).json({
+      error: "Could not delete note."
+    });
+  }
 });
 
-app.get("/api/tasks", requireAuth, async (_req, res) => {
-  if (!dbReady) return res.status(503).json({ error: "MongoDB is not connected." });
-  res.json(await Task.find({ userId: req.user._id }).sort({ createdAt: -1 }).lean());
+// ===============================
+// STUDY TASKS
+// ===============================
+
+app.get("/api/tasks", requireAuth, async (req, res) => {
+  try {
+    if (!dbReady) {
+      return res.status(503).json({
+        error: "MongoDB is disconnected."
+      });
+    }
+
+    const tasks = await Task.find({
+      userId: req.user._id
+    }).sort({ createdAt: -1 }).lean();
+
+    res.json(tasks);
+
+  } catch (err) {
+    console.error("Fetch tasks error:", err.message);
+    res.status(500).json({
+      error: "Could not load tasks."
+    });
+  }
 });
+
 app.post("/api/tasks", requireAuth, async (req, res) => {
-  if (!dbReady) return res.status(503).json({ error: "MongoDB is not connected." });
-  const title = String(req.body?.title || "").trim();
-  if (!title) return res.status(400).json({ error: "Task title is required." });
-  res.status(201).json(await Task.create({ title, userId: req.user._id }));
-});
-app.patch("/api/tasks/:id", requireAuth, async (req, res) => {
-  if (!dbReady) return res.status(503).json({ error: "MongoDB is not connected." });
-  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "Invalid task ID." });
-  const task = await Task.findOneAndUpdate({ _id: req.params.id, userId: req.user._id }, { completed: Boolean(req.body?.completed) }, { new: true });
-  if (!task) return res.status(404).json({ error: "Task not found." });
-  res.json(task);
-});
-app.delete("/api/tasks/:id", requireAuth, async (req, res) => {
-  if (!dbReady) return res.status(503).json({ error: "MongoDB is not connected." });
-  if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "Invalid task ID." });
-  await Task.findOneAndDelete({ _id: req.params.id, userId: req.user._id }); res.json({ ok: true });
+  try {
+    if (!dbReady) {
+      return res.status(503).json({
+        error: "MongoDB is disconnected."
+      });
+    }
+
+    const title = String(req.body?.title || "").trim();
+
+    if (!title) {
+      return res.status(400).json({
+        error: "Task title is required."
+      });
+    }
+
+    const task = await Task.create({
+      title,
+      userId: req.user._id
+    });
+
+    res.status(201).json(task);
+
+  } catch (err) {
+    console.error("Create task error:", err.message);
+    res.status(500).json({
+      error: "Could not create task."
+    });
+  }
 });
 
-app.get("*", (_req, res) => res.sendFile(path.join(__dirname, "../public/index.html")));
+app.patch("/api/tasks/:id", requireAuth, async (req, res) => {
+  try {
+    if (!dbReady) {
+      return res.status(503).json({
+        error: "MongoDB is disconnected."
+      });
+    }
+
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        error: "Invalid task ID."
+      });
+    }
+
+    const task = await Task.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        userId: req.user._id
+      },
+      {
+        completed: Boolean(req.body?.completed)
+      },
+      {
+        new: true,
+        runValidators: true
+      }
+    );
+
+    if (!task) {
+      return res.status(404).json({
+        error: "Task not found."
+      });
+    }
+
+    res.json(task);
+
+  } catch (err) {
+    console.error("Update task error:", err.message);
+    res.status(500).json({
+      error: "Could not update task."
+    });
+  }
+});
+
+app.delete("/api/tasks/:id", requireAuth, async (req, res) => {
+  try {
+    if (!dbReady) {
+      return res.status(503).json({
+        error: "MongoDB is disconnected."
+      });
+    }
+
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        error: "Invalid task ID."
+      });
+    }
+
+    await Task.findOneAndDelete({
+      _id: req.params.id,
+      userId: req.user._id
+    });
+
+    res.json({ ok: true });
+
+  } catch (err) {
+    console.error("Delete task error:", err.message);
+    res.status(500).json({
+      error: "Could not delete task."
+    });
+  }
+});
+
+// ===============================
+// FRONTEND FALLBACK
+// ===============================
+
+app.get("*", (_req, res) => {
+  res.sendFile(path.join(__dirname, "../public/index.html"));
+});
+
+// ===============================
+// START SERVER
+// ===============================
+
 const port = process.env.PORT || 5000;
-app.listen(port, () => console.log(`Learnly running on http://localhost:${port}`));
+
+app.listen(port, () => {
+  console.log(`Learnly running on port ${port}`);
+});
