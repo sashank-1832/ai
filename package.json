@@ -8,6 +8,7 @@
     "dev": "node --watch server/index.js"
   },
   "dependencies": {
+    "@google/genai": "^3.9.0",
     "@google/generative-ai": "^0.24.1",
     "bcryptjs": "^2.4.3",
     "dotenv": "^16.4.7",
